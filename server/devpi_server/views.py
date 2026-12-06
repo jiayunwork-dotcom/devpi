@@ -1016,6 +1016,22 @@ class PyPIView:
                 400, f"there are no files for {name} {version} on stage {stage.name}"
             )
 
+        if stage.release_review_enabled:
+            # A review-enabled source only ever pushes the last released
+            # file set.  External pushes are disabled entirely, and an
+            # internal push without any released file is a conflict
+            # (the target must remain unchanged).
+            if not pushdata.get("targetindex"):
+                return apiresult(
+                    409,
+                    "pushing from a release-review index to an external "
+                    "target is disabled")
+            if not stage.has_released_review_files(name, version):
+                return apiresult(
+                    409,
+                    "no released files for %s %s on review index %s" % (
+                        name, version, stage.name))
+
         # first, get all the links related to the source "to push" release
         try:
             linkstore = stage.get_linkstore_perstage(name, version)
@@ -1062,6 +1078,12 @@ class PyPIView:
         if len(parts) != 2:
             return apiresult(400, "targetindex not in format user/index")
         target_stage = self.context.getstage(*parts)
+        if target_stage.release_review_enabled:
+            # review-enabled indexes only accept files through the
+            # file_upload + review workflow, never via push
+            return apiresult(
+                409,
+                "push into release-review index %r is disabled" % targetindex)
         auth_user = request.authenticated_userid
         self.log.debug("targetindex %r, auth_user %r", targetindex, auth_user)
         if not request.has_permission("upload", context=target_stage):
@@ -1282,6 +1304,26 @@ class PyPIView:
 
             abort_if_invalid_filename(request, name, content_filename)
             self._update_versiondata_form(stage, request.POST)
+            if stage.release_review_enabled:
+                # review-enabled indexes never expose an upload directly:
+                # the bytes are stored and a new pending revision is
+                # created/updated; the released set only changes on
+                # approval via the +review endpoint.
+                try:
+                    stage.store_review_releasefile(
+                        project, version,
+                        content_filename, content_file, hashes=hashes)
+                except stage.MissesRegistration as e:
+                    abort_submit(request, 400, "%s" % e)
+                try:
+                    self.xom.config.hook.devpiserver_on_upload_sync(
+                        log=request.log, application_url=request.application_url,
+                        stage=stage, project=project, version=version)
+                except Exception as e:
+                    abort_submit(
+                        request, 200,
+                        "OK, but a trigger plugin failed: %s" % e, level="warn")
+                return Response("")
             try:
                 link = stage.store_releasefile(
                     project, version,
@@ -1434,6 +1476,61 @@ class PyPIView:
         view_verdata = self._make_view_verdata(verdata)
         apireturn(200, type="versiondata", result=view_verdata)
 
+    REVIEW_ROUTE_NAME = "/{user}/{index}/{project}/{version}/+review"
+
+    def _get_review_owner_stage(self):
+        """ Return the stage if the authenticated user owns the index.
+
+        The release review workflow is only available to the owner of
+        the index; every other principal (including anonymous) gets 403.
+        """
+        stage = self.context.stage
+        if self.request.authenticated_userid != stage.username:
+            apireturn(
+                403,
+                "only the owner of index %s may access its release review"
+                % stage.name)
+        return stage
+
+    @view_config(route_name=REVIEW_ROUTE_NAME, request_method="GET")
+    def release_review_get(self):
+        stage = self._get_review_owner_stage()
+        pending = stage.get_review_pending(
+            self.context.project, self.context.version)
+        if not pending:
+            apireturn(
+                404,
+                "no pending release review for %s-%s" % (
+                    self.context.project, self.context.version))
+        review = {
+            "revision": pending["revision"],
+            "files": {
+                basename: info["sha256"]
+                for basename, info in sorted(pending.get("files", {}).items())},
+        }
+        return Response(
+            body=(json.dumps(review, indent=2) + "\n").encode("utf-8"),
+            content_type="application/json")
+
+    @view_config(route_name=REVIEW_ROUTE_NAME, request_method="POST")
+    def release_review_post(self):
+        stage = self._get_review_owner_stage()
+        data = getjson(self.request)
+        if not isinstance(data, dict):
+            apireturn(400, "request body must be a JSON object")
+        revision = data.get("revision")
+        if not isinstance(revision, str) or not revision:
+            apireturn(
+                400, "the 'revision' field must be a non-empty string")
+        status = stage.approve_review(
+            self.context.project, self.context.version, revision)
+        if status == 204:
+            return Response(status=204)
+        apireturn(
+            409,
+            "revision %r is not the current pending release review"
+            % revision)
+
     def _make_view_verdata(self, verdata):
         view_verdata = get_mutable_deepcopy(verdata)
         elinks = view_verdata.pop("+elinks", None)
@@ -1482,12 +1579,20 @@ class PyPIView:
         if not entry.meta:
             abort(request, 410, "file existed, deleted in later serial")
 
+        # resolve the stage before any review gating; the meta check
+        # above preserves the 410 response for entries deleted with their
+        # version/index even when the stage itself is gone
+        stage = self.context.stage
+        if stage.release_review_enabled and not stage.is_released_review_entry(entry):
+            # Files which are only part of a pending review, or files
+            # replaced by a newer approved revision, are not served at
+            # their direct links.  The previously released bytes stay
+            # reachable until the next approval switches the set.
+            abort(request, 404, "no such file")
+
         if json_preferred(request):
             entry_data = get_mutable_deepcopy(entry.meta)
             apireturn(200, type="releasefilemeta", result=entry_data)
-
-        # getting the stage from context will cause 404 if stage is deleted
-        stage = self.context.stage
 
         url = URL(entry.url)
 
@@ -1561,6 +1666,16 @@ class PyPIView:
                  request_method="DELETE")
     def del_pkg(self):
         stage = self.context.stage
+        if (self.request.matched_route is not None
+                and self.request.matched_route.name
+                == "/{user}/{index}/+f/{relpath:.*}"
+                and stage.release_review_enabled):
+            # individual file deletion would bypass the review manifest;
+            # deleting the whole version/project clears both sets instead
+            apireturn(
+                409,
+                "deleting individual +f files is disabled on a "
+                "release-review index; delete the whole version instead")
         force = 'force' in self.request.params
         if not stage.ixconfig["volatile"] and not force:
             abort(self.request, 403, "cannot delete version on non-volatile index")

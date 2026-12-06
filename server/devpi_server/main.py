@@ -637,6 +637,10 @@ class XOM:
             "/{user}/{index}/{project}/{version}",
             "/{user:[^+/]+}/{index:[^+/]+}/{project:[^+/]+}/{version:[^/]+/?}")
         pyramid_config.add_route(
+            "/{user}/{index}/{project}/{version}/+review",
+            "/{user:[^+/]+}/{index:[^+/]+}/{project:[^+/]+}/"
+            "{version:[^/]+}/+review")
+        pyramid_config.add_route(
             "installer_simple",
             "/{user:[^+/]+}/{index:[^+/]+/?}",
             header="User-Agent:" + INSTALLER_USER_AGENT,

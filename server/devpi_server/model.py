@@ -3,6 +3,7 @@ import getpass
 import posixpath
 import re
 import json
+import uuid
 import warnings
 from devpi_common.metadata import get_latest_version
 from devpi_common.metadata import splitbasename, parse_version
@@ -18,6 +19,7 @@ from .config import hookimpl
 from .filestore import Digests
 from .filestore import FileEntry
 from .filestore import get_hash_spec
+from .filestore import get_hashes
 from .log import threadlog
 from .markers import unknown
 from .readonly import get_mutable_deepcopy
@@ -670,6 +672,15 @@ class BaseStage(object):
         return f"<{self.__class__.__name__} {self.name}>"
 
     @property
+    def release_review_enabled(self):
+        """ Whether the immutable release-review workflow is active.
+
+        Only private ``stage`` indexes can set the ``release_review``
+        config key; mirror and other stage types always report False.
+        """
+        return bool(self.ixconfig.get("release_review", False))
+
+    @property
     def model(self):
         return self.xom.model
 
@@ -1044,6 +1055,14 @@ class BaseStage(object):
         kw.pop("projects", None)  # we never modify this from the outside
         keep_unknown = kw.pop("_keep_unknown", False)
         (ixconfig, unknown) = self.get_indexconfig_from_kwargs(**kw)
+        # index configuration switches which can only be set at creation
+        # time must not be changed afterwards
+        for key in ("release_review",):
+            if key in ixconfig and key in self.ixconfig:
+                if self.ixconfig[key] != ixconfig[key]:
+                    raise InvalidIndexconfig(
+                        ["the '%s' setting can't be changed after index "
+                         "creation" % key])
         if unknown:
             if keep_unknown:
                 # used to import data when plugins aren't installed anymore
@@ -1280,10 +1299,13 @@ class PrivateStage(BaseStage):
             ("acl_toxresult_upload", [":ANONYMOUS:"]),
             ("bases", ()),
             ("mirror_whitelist", []),
-            ("mirror_whitelist_inheritance", "intersection")]
+            ("mirror_whitelist_inheritance", "intersection"),
+            ("release_review", False)]
 
     def normalize_indexconfig_value(self, key, value):
         if key == "volatile":
+            return ensure_boolean(value)
+        if key == "release_review":
             return ensure_boolean(value)
         if key == "bases":
             return normalize_bases(
@@ -1375,6 +1397,7 @@ class PrivateStage(BaseStage):
         if version not in versions:
             raise self.NotFound("version %r of project %r not found on stage %r" %
                                 (version, project, self.name))
+        self._delete_review_state(project, version)
         linkstore = self.get_mutable_linkstore_perstage(project, version)
         linkstore.remove_links()
         versions.remove(version)
@@ -1511,6 +1534,187 @@ class PrivateStage(BaseStage):
         """ get documentation zip content or None if no docs exists. """
         link = self.get_doczip_link(project, version)
         return link.entry.file_get_content() if link else None
+
+    #
+    # release review (the immutable ``release_review`` index option)
+    #
+
+    def key_review_pending(self, project, version):
+        return self.keyfs.REVIEWPENDING(
+            user=self.username, index=self.index,
+            project=normalize_name(project), version=version)
+
+    def key_review_released(self, project, version):
+        return self.keyfs.REVIEWRELEASED(
+            user=self.username, index=self.index,
+            project=normalize_name(project), version=version)
+
+    def get_review_pending(self, project, version):
+        data = self.key_review_pending(project, version).get()
+        if not data:
+            return None
+        return get_mutable_deepcopy(data)
+
+    def get_review_released(self, project, version):
+        data = self.key_review_released(project, version).get()
+        if not data:
+            return None
+        return get_mutable_deepcopy(data)
+
+    @staticmethod
+    def _review_file_info(entry, sha256_hex):
+        return {
+            "sha256": sha256_hex,
+            "entrypath": entry.relpath,
+            "hash_spec": entry._hash_spec or "sha256=%s" % sha256_hex,
+        }
+
+    def store_review_releasefile(
+            self, project, version, filename, content_or_file, *,
+            hashes=None):
+        """ Store an uploaded release file into the pending review set.
+
+        The file bytes are written to the filestore, but no release link
+        is added to the version metadata and the simple links are not
+        regenerated, so installers keep seeing the last released set.
+
+        An existing pending batch is amended (same basename replaces the
+        bytes, other names are kept); otherwise the last released file set
+        is the starting point (empty for the first review).  Every
+        successful ``file_upload`` mints a fresh, non-reusable revision id.
+        """
+        if self.customizer.readonly:
+            raise ReadonlyIndex("index is marked read only")
+        project = normalize_name(project)
+        filename = ensure_unicode(filename)
+        if not self.get_versiondata_perstage(project, version):
+            # there's a chance the version was guessed from the
+            # filename, which might have swapped dashes to underscores
+            if '_' in version:
+                version = version.replace('_', '-')
+                if not self.get_versiondata_perstage(project, version):
+                    raise MissesRegistration("%s-%s", project, version)
+            else:
+                raise MissesRegistration("%s-%s", project, version)
+        if hashes is None or "sha256" not in hashes:
+            sha256_hex = get_hashes(
+                content_or_file, hash_types=("sha256",))["sha256"]
+        else:
+            sha256_hex = hashes["sha256"]
+        linkstore = self.get_mutable_linkstore_perstage(project, version)
+        entry = linkstore._create_file_entry(
+            filename, content_or_file, hashes=hashes)
+        entry.project = project
+        entry.version = version
+        info = self._review_file_info(entry, sha256_hex)
+        revision = uuid.uuid4().hex
+        pending_key = self.key_review_pending(project, version)
+        with pending_key.update() as pending:
+            if pending:
+                files = dict(pending.get("files", {}))
+            else:
+                released = self.get_review_released(project, version)
+                files = dict(released["files"]) if released else {}
+            files[filename] = info
+            pending.clear()
+            pending["revision"] = revision
+            pending["files"] = files
+        threadlog.info(
+            "release review: new pending revision %s for %s-%s "
+            "with %d files", revision, project, version, len(files))
+        return entry, revision, files
+
+    def approve_review(self, project, version, revision):
+        """ Promote the current pending revision to the released set.
+
+        Returns the HTTP status code for the client.  Only the revision
+        which is currently pending can be approved.  A stale/unknown
+        revision or a missing pending batch yields 409 and leaves the
+        released content untouched.  The state transition and the update
+        of the canonical release links happen in the calling request
+        transaction, so concurrent uploads and approvals serialize.
+        """
+        project = normalize_name(project)
+        pending = self.get_review_pending(project, version)
+        if not pending or pending.get("revision") != revision:
+            return 409
+        files = pending.get("files") or {}
+        if not files:
+            return 409
+        self.key_review_released(project, version).set(
+            {"revision": revision, "files": files})
+        self.key_review_pending(project, version).delete()
+        self._publish_review_links(project, version, files)
+        threadlog.info(
+            "release review: approved revision %s for %s-%s "
+            "with %d files", revision, project, version, len(files))
+        return 204
+
+    def _publish_review_links(self, project, version, files):
+        """ Replace the releasefile links with the released review set.
+
+        Documentation and tox-result links are preserved.  The simple
+        link cache is regenerated from the resulting version metadata.
+        """
+        key = self.key_projversion(project, version)
+        with key.update() as verdata:
+            links = [
+                link for link in verdata.get("+elinks", [])
+                if link.get("rel") != "releasefile"]
+            for basename in sorted(files):
+                info = files[basename]
+                links.append({
+                    "rel": "releasefile",
+                    "entrypath": info["entrypath"],
+                    "hash_spec": info.get("hash_spec") or "",
+                    "_log": [],
+                })
+            verdata["+elinks"] = links
+        self._regen_simplelinks(project)
+
+    def is_released_review_entry(self, entry):
+        """ Whether a ``+f`` file entry belongs to the released set. """
+        if not self.release_review_enabled:
+            return True
+        project = entry.project
+        version = entry.version
+        if not project or not version:
+            return False
+        released = self.get_review_released(project, version)
+        if not released:
+            return False
+        return any(
+            info.get("entrypath") == entry.relpath
+            for info in released.get("files", {}).values())
+
+    def has_released_review_files(self, project, version):
+        released = self.get_review_released(project, version)
+        return bool(released and released.get("files"))
+
+    def _delete_review_state(self, project, version):
+        """ Delete pending/released review manifests and pending bytes.
+
+        The released file entries are removed separately through the
+        normal link-store cleanup; here we remove entries which only
+        exist in the pending manifest (never linked into version data)
+        and then delete both review keys.
+        """
+        pending_key = self.key_review_pending(project, version)
+        pending = self.get_review_pending(project, version)
+        if pending:
+            for info in pending.get("files", {}).values():
+                entry = self.filestore.get_file_entry(info["entrypath"])
+                if entry is not None and entry.meta:
+                    try:
+                        entry.delete()
+                    except Exception:  # noqa: BLE001
+                        threadlog.exception(
+                            "release review: failed to delete pending "
+                            "file entry %s", info["entrypath"])
+            pending_key.delete()
+        released_key = self.key_review_released(project, version)
+        if released_key.exists():
+            released_key.delete()
 
     def get_last_change_serial_perstage(self, at_serial=None):
         tx = self.keyfs.tx
@@ -2022,6 +2226,11 @@ def add_keys(xom, keyfs):
     keyfs.add_key("PROJVERSIONS", "{user}/{index}/{project}/.versions", set)
     keyfs.add_key("PROJVERSION", "{user}/{index}/{project}/{version}/.config", dict)
     keyfs.add_key("PROJNAMES", "{user}/{index}/.projects", set)
+    # release review state (only used when the index has release_review=True)
+    keyfs.add_key("REVIEWPENDING",
+                  "{user}/{index}/{project}/{version}/.review", dict)
+    keyfs.add_key("REVIEWRELEASED",
+                  "{user}/{index}/{project}/{version}/.release", dict)
     keyfs.add_key("STAGEFILE",
                   "{user}/{index}/+f/{hashdir_a}/{hashdir_b}/{filename}", dict)
 

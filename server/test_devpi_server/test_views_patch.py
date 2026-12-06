@@ -19,6 +19,7 @@ def test_index_patch(testapp):
         'mirror_whitelist': [],
         'mirror_whitelist_inheritance': 'intersection',
         'projects': [],
+        'release_review': False,
         'type': 'stage',
         'volatile': True}
     # add to acl_upload

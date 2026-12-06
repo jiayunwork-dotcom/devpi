@@ -490,6 +490,142 @@ The description is included as is on the index overview page. You can't use any
 html here for security reasons.
 
 
+.. _release_review_section:
+
+Reviewing a whole release file manifest
+---------------------------------------
+
+.. versionadded:: 6.18
+
+When a package is built for several platforms, its files are often uploaded
+in several separate steps.  The optional **release review** workflow lets an
+index owner assemble the complete file manifest for one project version,
+review the checksums of all uploaded bytes, and only then make the whole set
+visible to installers.  While the review is pending, the previous approved
+file set keeps being served at its original links, so installation clients
+never see a half-uploaded release.
+
+The feature is enabled per private (``type=stage``) index at creation time by
+passing ``"release_review": true`` in the JSON body of
+``PUT /{user}/{index}``:
+
+.. code-block:: console
+
+   $ curl -u emilie:secret -X PUT \
+         http://localhost:3141/emilie/release \
+         -H 'Content-Type: application/json' \
+         -d '{"release_review": true}'
+
+The switch defaults to ``false`` and **cannot be changed after the index has
+been created**; a later ``PATCH`` that changes ``release_review`` is rejected
+with HTTP 400.  Indexes created without the option behave exactly as before.
+The current value is part of the index configuration returned by
+``GET /{user}/{index}``.
+
+Uploads work exactly like regular uploads (for example with
+``devpi upload`` or a multipart ``file_upload`` POST).  Every successful
+``file_upload`` adds the uploaded file to the pending review batch of that
+project and version:
+
+.. code-block:: console
+
+   $ curl -u emilie:secret -X POST \
+         http://localhost:3141/emilie/release/ \
+         -F ':action=file_upload' \
+         -F 'name=mytool' -F 'version=1.2.0' \
+         -F 'content=@mytool-1.2.0-py3-none-any.whl'
+   $ curl -u emilie:secret -X POST \
+         http://localhost:3141/emilie/release/ \
+         -F ':action=file_upload' \
+         -F 'name=mytool' -F 'version=1.2.0' \
+         -F 'content=@mytool-1.2.0-cp311-cp311-manylinux_x86_64.whl'
+   $ curl -u emilie:secret -X POST \
+         http://localhost:3141/emilie/release/ \
+         -F ':action=file_upload' \
+         -F 'name=mytool' -F 'version=1.2.0' \
+         -F 'content=@mytool-1.2.0-cp311-cp311-win_amd64.whl'
+
+Files with the same name replace the pending bytes of that name; all other
+names of the batch are kept.  If a pending batch already exists, uploads
+continue to amend it; otherwise the batch starts from the last approved file
+set (empty for the first review).  Registering metadata with the
+``:action=submit`` action does not create a review revision.  Each successful
+upload mints a new, never-reused ``revision`` string for the current batch.
+
+The index owner (the user owning the index; other users and anonymous
+callers receive HTTP 403) inspects the pending manifest at
+``GET /{user}/{index}/{project}/{version}/+review``:
+
+.. code-block:: console
+
+   $ curl -u emilie:secret \
+         http://localhost:3141/emilie/release/mytool/1.2.0/+review
+   {
+     "revision": "9f2c…e1",
+     "files": {
+       "mytool-1.2.0-cp311-cp311-manylinux_x86_64.whl": "a3…",
+       "mytool-1.2.0-cp311-cp311-win_amd64.whl": "7b…",
+       "mytool-1.2.0-py3-none-any.whl": "1c…"
+     }
+   }
+
+The ``files`` object maps each file name to the lowercase hexadecimal
+SHA-256 digest of the original uploaded bytes, which can be compared with
+``sha256sum`` on the build artifacts.  When no batch is pending the address
+returns HTTP 404.
+
+To approve the manifest, the owner POSTs the current revision back to the
+same address:
+
+.. code-block:: console
+
+   $ curl -u emilie:secret -X POST \
+         http://localhost:3141/emilie/release/mytool/1.2.0/+review \
+         -H 'Content-Type: application/json' \
+         -d '{"revision": "9f2c…e1"}' -i
+   HTTP/1.1 204 No Content
+
+A missing or empty/non-string ``revision`` yields HTTP 400.  Only the
+revision currently recorded as pending can be approved: an older revision
+(for example after another upload produced a new one) or a POST without a
+pending batch yields HTTP 409 and leaves the approved content unchanged.
+The approval is atomic with the concurrent uploads: upload and approval
+requests are serialized by the server's transaction lock, so no upload is
+lost and bytes uploaded after the reviewed revision can never be released
+by approving that stale revision.  The pending and approved state is stored
+persistently; restarting the server keeps both, and approval never requires
+re-uploading files.
+
+Once approved, the complete set becomes the only set shown by
+``+simple`` (HTML and PEP 691 JSON) and by the project/version JSON
+endpoints.  Pending links never override same-named files inherited from
+base indexes.  ``+f`` GET/HEAD requests and in-site pushes use only the
+latest approved set:
+
+* until the next approval, the previous approved files remain downloadable
+  at their original links;
+* files that only exist in the pending batch, and files replaced by a newer
+  approved revision, return HTTP 404 at their direct ``+f`` links;
+* an in-site push from a review-enabled index without any approved file for
+  the version returns HTTP 409 and leaves the target index unchanged;
+* pushing into a review-enabled index, or pushing from one to an external
+  target (``posturl``), returns HTTP 409 — files must enter such an index
+  through the upload/review workflow;
+* deleting an individual ``+f`` file on a review-enabled index returns
+  HTTP 409; delete the whole project or version instead
+  (``DELETE /{user}/{index}/{project}/{version}``), which removes both the
+  pending and the approved state.  A later re-upload starts a fresh batch
+  with a new revision; old revision identifiers can no longer be approved.
+
+.. note::
+
+   The review endpoints are part of the HTTP API; the ``devpi`` command
+   line client has no dedicated review command yet, so the inspection and
+   approval steps are performed with ``curl`` (or any HTTP client) as shown
+   above.  Ordinary ``devpi upload`` continues to work unchanged and feeds
+   the pending batch.
+
+
 Switching Between Indices
 -------------------------
 
