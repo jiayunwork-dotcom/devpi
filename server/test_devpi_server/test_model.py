@@ -932,6 +932,28 @@ class TestStage:
         assert len(results) == 1
         assert results[0] == toxresultdata
 
+        # a locally written report has the release file entrypath as origin
+        tox_link = tox_links[0]
+        assert tox_link.for_entrypath == link.relpath
+        assert tox_link.origin_entrypath == link.relpath
+        origin_results = stage.get_toxresults(link, with_origin=True)
+        assert origin_results == [(link.relpath, toxresultdata)]
+        # the default and False stay backwards compatible
+        assert stage.get_toxresults(link, with_origin=False) == [
+            toxresultdata]
+
+        # an explicit origin is stored as given
+        other_origin = "other/index/+f/ab/cd/pkg1-1.0.tar.gz"
+        stage.store_toxresult(
+            link, b"{}", origin_entrypath=other_origin)
+        linkstore = stage.get_linkstore_perstage("pkg1", "1.0")
+        tox_links = list(linkstore.get_links(rel="toxresult"))
+        assert len(tox_links) == 2
+        assert tox_links[1].origin_entrypath == other_origin
+        origins = [x for x, _ in stage.get_toxresults(
+            link, with_origin=True)]
+        assert origins == [link.relpath, other_origin]
+
     def test_store_and_get_volatile(self, stage):
         stage.modify(volatile=False)
         content = b"123"

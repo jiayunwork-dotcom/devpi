@@ -41,6 +41,32 @@ You can then run a server from this new state::
 and check through a browser that all your data got migrated correctly.
 Once you are happy you can remove the old serverdir.
 
+Backups can be restored repeatedly into fresh instances, the order of
+the ``files`` entries inside ``dataindex.json`` doesn't matter:
+``devpi-import`` always restores release files before the test reports
+attached to them and matches each report to exactly one release file in
+the same index, project and version.  If a report can't be matched to a
+release file, or the match is ambiguous, the import of the affected
+index is rolled back completely and ``devpi-import`` exits with a
+non-zero status, so none of that index's projects, versions, release
+files or reports from the failed recovery are left behind.
+
+The release file a test report (``toxresult``) was originally created
+for is recorded as its origin.  From Python code you can look it up
+while reading a stage within a transaction::
+
+    stage = xom.model.getstage("user/dev")
+    for origin_entrypath, toxresult in stage.get_toxresults(
+            release_link, with_origin=True):
+        print(origin_entrypath, toxresult)
+
+``origin_entrypath`` is the relative storage path of the release file
+the report was first associated with.  It is kept when a backup is
+imported and exported again, even if the report is stored under a new
+path in the target instance.  Without ``with_origin`` (or with
+``with_origin=False``) ``get_toxresults`` keeps returning the plain
+report JSON values, as before.
+
 .. note::
 
     Only your private indexes are fully exported and can be imported.

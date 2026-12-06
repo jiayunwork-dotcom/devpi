@@ -2,6 +2,8 @@ import os
 import sys
 import pytest
 import json
+from pathlib import Path
+from devpi_common.validation import normalize_name
 from devpi_server.config import hookimpl
 from devpi_server.filestore import get_hashes
 from devpi_server.filestore import make_splitdir
@@ -650,6 +652,380 @@ class TestImportExport:
             assert toxresult.for_entrypath == release.relpath
             # we expect the name from the imported data
             assert toxresult.basename == "hello-0.9.tar.gz.toxresult0"
+            # the old fixture has no origin_entrypath, so the for_entrypath
+            # from the backup is used as the origin of the report
+            results = stage.get_toxresults(release, with_origin=True)
+            (origin, result), = results
+            assert origin == "root/dev/hello/0.9/hello-0.9.tar.gz"
+            assert isinstance(result, dict)
+            # without with_origin only the report json values are returned
+            assert all(
+                isinstance(x, dict) for x in stage.get_toxresults(release))
+            assert all(
+                isinstance(x, dict)
+                for x in stage.get_toxresults(release, with_origin=False))
+
+    def test_toxresult_export_has_entrypath_and_origin(
+            self, impexp, tox_result_data):
+        mapp1 = impexp.mapp1
+        api = mapp1.create_and_use()
+        content = b'content'
+        mapp1.upload_file_pypi("hello-1.0.tar.gz", content, "hello", "1.0")
+        path, = mapp1.get_release_paths("hello")
+        mapp1.upload_toxresult(
+            "/" + path.strip("/"), json.dumps(tox_result_data))
+        impexp.export()
+        data = json.loads(
+            impexp.exportdir.joinpath('dataindex.json').read_bytes())
+        files = data['indexes'][api.stagename]['files']
+        release = [x for x in files if x['type'] == 'releasefile']
+        (release_filedesc,) = release
+        (tox_filedesc,) = [x for x in files if x['type'] == 'toxresult']
+        # the release file description records its storage entrypath
+        assert release_filedesc['entrypath'] == (
+            f"{api.stagename}/+f/"
+            f"{relpath_prefix(content)}/hello-1.0.tar.gz")
+        # the report references the same entrypath and records it as origin
+        assert tox_filedesc['for_entrypath'] == \
+            release_filedesc['entrypath']
+        assert tox_filedesc['origin_entrypath'] == \
+            release_filedesc['entrypath']
+
+    def test_toxresult_import_with_reordered_files(
+            self, impexp, tox_result_data):
+        mapp1 = impexp.mapp1
+        api = mapp1.create_and_use()
+        content = b'content'
+        mapp1.upload_file_pypi("hello-1.0.tar.gz", content, "hello", "1.0")
+        path, = mapp1.get_release_paths("hello")
+        mapp1.upload_toxresult(
+            "/" + path.strip("/"), json.dumps(tox_result_data))
+        impexp.export()
+        # move the toxresult description in front of the release file
+        data_path = impexp.exportdir.joinpath('dataindex.json')
+        data = json.loads(data_path.read_bytes())
+        files = data['indexes'][api.stagename]['files']
+        tox_idx = next(i for i, x in enumerate(files)
+                       if x['type'] == 'toxresult')
+        tox_filedesc = files.pop(tox_idx)
+        files.insert(0, tox_filedesc)
+        data_path.write_text(json.dumps(data))
+        # the reordered backup still imports correctly
+        mapp2 = impexp.new_import()
+        with mapp2.xom.keyfs.read_transaction():
+            stage = mapp2.xom.model.getstage(api.stagename)
+            (link,) = stage.get_releaselinks("hello")
+            assert link.entry.file_get_content() == content
+            link = stage.get_link_from_entrypath(link.entrypath)
+            (result,) = stage.get_toxresults(link)
+            assert result == tox_result_data
+            linkstore = stage.get_linkstore_perstage(
+                link.project, link.version)
+            tox_link, = linkstore.get_links(
+                rel="toxresult", for_entrypath=link)
+            assert tox_link.for_entrypath == link.relpath
+
+    def test_toxresult_reorder_multi_project_matches_original(
+            self, impexp, tox_result_data, storage_args):
+        # two projects with distinct release files and reports, reordered
+        # arbitrarily in the backup, must be restored with every report
+        # still attached to its original release file
+        mapp1 = impexp.mapp1
+        api = mapp1.create_and_use()
+        uploads = {
+            "hello": ("hello-1.0.tar.gz", "1.0", b"hello-content"),
+            "world": ("world-2.0.tar.gz", "2.0", b"world-content"),
+        }
+        for name, (basename, version, content) in uploads.items():
+            mapp1.upload_file_pypi(
+                basename, content, name, version)
+            path, = mapp1.get_release_paths(name)
+            mapp1.upload_toxresult(
+                "/" + path.strip("/"), json.dumps(tox_result_data))
+        impexp.export()
+
+        def describe(path):
+            data = json.loads(
+                path.joinpath('dataindex.json').read_bytes())
+            files = data['indexes'][api.stagename]['files']
+            release = sorted(
+                (x['projectname'], x['entrypath'])
+                for x in files if x['type'] == 'releasefile')
+            reports = sorted(
+                (x['projectname'], x['for_entrypath'],
+                 x['origin_entrypath'])
+                for x in files if x['type'] == 'toxresult')
+            return release, reports
+
+        before_release, before_reports = describe(impexp.exportdir)
+        # shuffle the files so reports come first in reverse order
+        data_path = impexp.exportdir.joinpath('dataindex.json')
+        data = json.loads(data_path.read_bytes())
+        files = data['indexes'][api.stagename]['files']
+        files.sort(key=lambda x: 0 if x['type'] == 'toxresult' else 1)
+        data_path.write_text(json.dumps(data))
+        mapp2 = impexp.new_import()
+        exportdir2 = impexp.exportdir.parent / "export_after"
+        from devpi_server.importexport import export as do_export_cmd
+        with mapp2.xom.keyfs.read_transaction():
+            stage = mapp2.xom.model.getstage(api.stagename)
+            for name, (basename, version, content) in uploads.items():
+                (link,) = stage.get_releaselinks(name)
+                assert link.entry.file_get_content() == content
+                link = stage.get_link_from_entrypath(link.entrypath)
+                (result,) = stage.get_toxresults(link)
+                assert result == tox_result_data
+        argv = [
+            "devpi-export",
+            "--serverdir", str(mapp2.xom.config.server_path),
+            *storage_args(mapp2.xom.config.server_path),
+            exportdir2]
+        assert do_export_cmd(argv=argv) == 0
+        after_release, after_reports = describe(exportdir2)
+        # the same release files and reports are recovered and each
+        # report still points at the same release file as before
+        assert after_release == before_release
+        assert after_reports == before_reports
+
+    def test_toxresult_origin_preserved_on_reexport(
+            self, impexp, tox_result_data, storage_args):
+        mapp1 = impexp.mapp1
+        api = mapp1.create_and_use()
+        content = b'content'
+        mapp1.upload_file_pypi("hello-1.0.tar.gz", content, "hello", "1.0")
+        path, = mapp1.get_release_paths("hello")
+        mapp1.upload_toxresult(
+            "/" + path.strip("/"), json.dumps(tox_result_data))
+        impexp.export()
+        # simulate an old backup without origin_entrypath information
+        data_path = impexp.exportdir.joinpath('dataindex.json')
+        data = json.loads(data_path.read_bytes())
+        files = data['indexes'][api.stagename]['files']
+        (tox_filedesc,) = [x for x in files if x['type'] == 'toxresult']
+        original_for_entrypath = tox_filedesc['for_entrypath']
+        del tox_filedesc['origin_entrypath']
+        data_path.write_text(json.dumps(data))
+        # import the old backup
+        mapp2 = impexp.new_import()
+        with mapp2.xom.keyfs.read_transaction():
+            stage = mapp2.xom.model.getstage(api.stagename)
+            (link,) = stage.get_releaselinks("hello")
+            link = stage.get_link_from_entrypath(link.entrypath)
+            (origin, result), = stage.get_toxresults(
+                link, with_origin=True)
+            assert origin == original_for_entrypath
+            assert result == tox_result_data
+        # export again, the origin from the first backup is preserved
+        exportdir2 = impexp.exportdir.parent / "export2"
+        from devpi_server.importexport import export as do_export_cmd
+        argv = [
+            "devpi-export",
+            "--serverdir", str(mapp2.xom.config.server_path),
+            *storage_args(mapp2.xom.config.server_path),
+            exportdir2]
+        assert do_export_cmd(argv=argv) == 0
+        data2 = json.loads(exportdir2.joinpath('dataindex.json').read_bytes())
+        files2 = data2['indexes'][api.stagename]['files']
+        (tox_filedesc2,) = [x for x in files2 if x['type'] == 'toxresult']
+        # for_entrypath points at the release file in the current index
+        assert tox_filedesc2['for_entrypath'] == link.relpath
+        # the origin from the first backup is still recorded
+        assert tox_filedesc2['origin_entrypath'] == original_for_entrypath
+
+    def test_toxresult_missing_release_file_fails(
+            self, makeimpexp, tox_result_data, terminalwriter):
+        impexp = makeimpexp()
+        mapp1 = impexp.mapp1
+        api = mapp1.create_and_use()
+        mapp1.upload_file_pypi(
+            "hello-1.0.tar.gz", b'content', "hello", "1.0")
+        path, = mapp1.get_release_paths("hello")
+        mapp1.upload_toxresult(
+            "/" + path.strip("/"), json.dumps(tox_result_data))
+        impexp.export()
+        # a fresh target instance for the failed import
+        target = makeimpexp()
+        # drop the release file description from the backup
+        data_path = impexp.exportdir.joinpath('dataindex.json')
+        data = json.loads(data_path.read_bytes())
+        files = data['indexes'][api.stagename]['files']
+        files[:] = [x for x in files if x['type'] != 'releasefile']
+        data_path.write_text(json.dumps(data))
+        with pytest.raises(Fatal, match="Couldn't find a release file"):
+            do_import(impexp.exportdir, terminalwriter, target.mapp1.xom)
+        # the failed import left nothing of this project behind
+        with target.mapp1.xom.keyfs.read_transaction():
+            stage = target.mapp1.xom.model.getstage(api.stagename)
+            assert list(stage.list_projects_perstage()) == []
+        # no partially uploaded files remain on disk either
+        serverdir = target.mapp1.xom.config.server_path
+        assert list(Path(str(serverdir)).rglob("*hello*")) == []
+
+    @pytest.mark.storage_with_filesystem
+    def test_toxresult_failure_leaves_no_files_on_disk(
+            self, makeimpexp, tox_result_data, terminalwriter):
+        impexp = makeimpexp()
+        mapp1 = impexp.mapp1
+        api = mapp1.create_and_use()
+        mapp1.upload_file_pypi(
+            "hello-1.0.tar.gz", b'content', "hello", "1.0")
+        path, = mapp1.get_release_paths("hello")
+        mapp1.upload_toxresult(
+            "/" + path.strip("/"), json.dumps(tox_result_data))
+        impexp.export()
+        target = makeimpexp()
+        data_path = impexp.exportdir.joinpath('dataindex.json')
+        data = json.loads(data_path.read_bytes())
+        files = data['indexes'][api.stagename]['files']
+        files[:] = [x for x in files if x['type'] != 'releasefile']
+        data_path.write_text(json.dumps(data))
+        with pytest.raises(Fatal):
+            do_import(impexp.exportdir, terminalwriter, target.mapp1.xom)
+        serverdir = Path(str(target.mapp1.xom.config.server_path))
+        assert list(serverdir.rglob("*hello*")) == []
+
+    def test_toxresult_multiple_matching_release_files_fail(
+            self, makeimpexp, tox_result_data, terminalwriter):
+        impexp = makeimpexp()
+        mapp1 = impexp.mapp1
+        api = mapp1.create_and_use()
+        mapp1.upload_file_pypi(
+            "hello-1.0.tar.gz", b'content1', "hello", "1.0")
+        impexp.export()
+        target = makeimpexp()
+        data_path = impexp.exportdir.joinpath('dataindex.json')
+        data = json.loads(data_path.read_bytes())
+        index_data = data['indexes'][api.stagename]
+        files = index_data['files']
+        (release_desc,) = [x for x in files if x['type'] == 'releasefile']
+        # craft an old-style backup with a second release file of the same
+        # project, version and basename, as can happen in damaged backups
+        second_relpath = (
+            f"{api.stagename}/hello/1.0/extra/hello-1.0.tar.gz")
+        second_path = impexp.exportdir.joinpath(second_relpath)
+        second_path.parent.mkdir(parents=True, exist_ok=True)
+        # same content, so the checksum of the copied entry mapping matches
+        second_path.write_bytes(b'content1')
+        second_desc = dict(release_desc)
+        second_desc['relpath'] = second_relpath
+        files.append(second_desc)
+        # old-style backup: strip entrypath info so the basename matching
+        # of the report finds both release files
+        for filedesc in files:
+            filedesc.pop('entrypath', None)
+        report_path = (
+            f"{api.stagename}/hello/1.0/some-toxresult.json")
+        report_file = impexp.exportdir.joinpath(report_path)
+        report_file.parent.mkdir(parents=True, exist_ok=True)
+        report_file.write_text(json.dumps(tox_result_data))
+        files.append({
+            "projectname": "hello",
+            "version": "1.0",
+            "type": "toxresult",
+            "for_entrypath":
+                f"{api.stagename}/+f/whatever/hello-1.0.tar.gz",
+            "relpath": report_path})
+        data_path.write_text(json.dumps(data))
+        with pytest.raises(Fatal, match="multiple release files"):
+            do_import(impexp.exportdir, terminalwriter, target.mapp1.xom)
+        # the failed import left nothing of this project behind
+        with target.mapp1.xom.keyfs.read_transaction():
+            stage = target.mapp1.xom.model.getstage(api.stagename)
+            assert list(stage.list_projects_perstage()) == []
+
+    def test_import_command_nonzero_exit_on_toxresult_mismatch(
+            self, makeimpexp, tox_result_data, makemapp, gen_path,
+            storage_args):
+        impexp = makeimpexp()
+        mapp1 = impexp.mapp1
+        api = mapp1.create_and_use()
+        mapp1.upload_file_pypi(
+            "hello-1.0.tar.gz", b'content', "hello", "1.0")
+        path, = mapp1.get_release_paths("hello")
+        mapp1.upload_toxresult(
+            "/" + path.strip("/"), json.dumps(tox_result_data))
+        impexp.export()
+        data_path = impexp.exportdir.joinpath('dataindex.json')
+        data = json.loads(data_path.read_bytes())
+        files = data['indexes'][api.stagename]['files']
+        # make the report point at a non existing entrypath
+        for filedesc in files:
+            if filedesc['type'] == 'toxresult':
+                filedesc['for_entrypath'] = (
+                    f"{api.stagename}/+f/000/000/missing.tar.gz")
+        data_path.write_text(json.dumps(data))
+        serverdir = gen_path()
+        argv = [
+            "devpi-import",
+            "--no-events",
+            "--serverdir", serverdir,
+            *storage_args(serverdir),
+            impexp.exportdir]
+        from devpi_server.importexport import import_
+        assert import_(argv=argv) == 1
+        # the failed import didn't create the project in the new instance
+        mapp2 = makemapp(options=["--serverdir", serverdir])
+        with mapp2.xom.keyfs.read_transaction():
+            stage = mapp2.xom.model.getstage(api.stagename)
+            assert list(stage.list_projects_perstage()) == []
+
+    def test_failed_toxresult_rolls_back_whole_index(
+            self, makeimpexp, tox_result_data, terminalwriter):
+        # a good project is imported first, then a second project fails,
+        # the whole index has to be rolled back
+        impexp = makeimpexp()
+        mapp1 = impexp.mapp1
+        api = mapp1.create_and_use()
+        mapp1.upload_file_pypi(
+            "good-1.0.tar.gz", b'good', "good", "1.0")
+        mapp1.upload_file_pypi(
+            "bad-1.0.tar.gz", b'bad', "bad", "1.0")
+        bad_path, = (
+            x for x in mapp1.get_release_paths("bad"))
+        mapp1.upload_toxresult(
+            "/" + bad_path.strip("/"), json.dumps(tox_result_data))
+        impexp.export()
+        target = makeimpexp()
+        data_path = impexp.exportdir.joinpath('dataindex.json')
+        data = json.loads(data_path.read_bytes())
+        files = data['indexes'][api.stagename]['files']
+        # remove the release file of the second project, so its report
+        # can't be matched and the import of the index fails
+        files[:] = [
+            x for x in files
+            if not (x['type'] == 'releasefile'
+                    and normalize_name(x['projectname']) == 'bad')]
+        data_path.write_text(json.dumps(data))
+        with pytest.raises(Fatal, match="Couldn't find a release file"):
+            do_import(impexp.exportdir, terminalwriter, target.mapp1.xom)
+        # neither the good nor the bad project remain in the failed index
+        with target.mapp1.xom.keyfs.read_transaction():
+            stage = target.mapp1.xom.model.getstage(api.stagename)
+            assert list(stage.list_projects_perstage()) == []
+
+    def test_orphan_filedesc_rolls_back_whole_index(
+            self, makeimpexp, terminalwriter):
+        # a filedesc without a matching project triggers the missing
+        # files check, the whole index still has to be rolled back
+        impexp = makeimpexp()
+        mapp1 = impexp.mapp1
+        api = mapp1.create_and_use()
+        mapp1.upload_file_pypi(
+            "good-1.0.tar.gz", b'good', "good", "1.0")
+        impexp.export()
+        target = makeimpexp()
+        data_path = impexp.exportdir.joinpath('dataindex.json')
+        data = json.loads(data_path.read_bytes())
+        index_data = data['indexes'][api.stagename]
+        # drop the project metadata, keep the file description, so the
+        # file can't be attributed to any project
+        index_data['projects'] = {}
+        data_path.write_text(json.dumps(data))
+        with pytest.raises(Fatal, match="Some files weren't imported"):
+            do_import(impexp.exportdir, terminalwriter, target.mapp1.xom)
+        with target.mapp1.xom.keyfs.read_transaction():
+            stage = target.mapp1.xom.model.getstage(api.stagename)
+            assert list(stage.list_projects_perstage()) == []
 
     def test_import_without_history_log(self, impexp, tox_result_data):
         DUMP_FILE = {

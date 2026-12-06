@@ -1232,7 +1232,10 @@ class PyPIView:
                     ref_link = tstore.get_links(entrypath=new_entry.relpath)[0]
                     with toxlink.entry.file_open_read() as f:
                         tlink = target_stage.store_toxresult(
-                            ref_link, f, hashes=toxlink.entry.hashes)
+                            ref_link, f, hashes=toxlink.entry.hashes,
+                            origin_entrypath=(
+                                toxlink.origin_entrypath
+                                or toxlink.for_entrypath))
                     tlink.add_logs(
                         x for x in toxlink.get_logs()
                         if x.get('what') != 'overwrite')
@@ -1543,6 +1546,10 @@ class PyPIView:
                 if for_entrypath is not None:
                     linkdict["for_href"] = \
                         url_for_entrypath(self.request, for_entrypath)
+                origin_entrypath = linkdict.pop("origin_entrypath", None)
+                if origin_entrypath is not None:
+                    linkdict["origin_href"] = \
+                        url_for_entrypath(self.request, origin_entrypath)
                 if "_log" in linkdict:
                     linkdict["log"] = list(linkdict.pop("_log"))
                 links.append(linkdict)

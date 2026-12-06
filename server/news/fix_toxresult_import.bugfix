@@ -1,0 +1,18 @@
+Fix restoring backups of writable indexes when the order of the
+``files`` entries in ``dataindex.json`` was changed. Release files are
+now always imported before the ``toxresult`` reports attached to them
+and each report is matched to exactly one release file, restricted to
+the index, normalized project name and version. New backups record the
+storage entrypath of each release file, while backups without that
+information keep matching the basename of ``for_entrypath``. An import
+fails with a fatal error and a non-zero exit code, without leaving any
+data of the affected index behind, when no release file or more than
+one release file matches a report.
+
+The release file a report was originally created for is now recorded as
+``origin_entrypath`` and exposed via
+``stage.get_toxresults(release_link, with_origin=True)``, which returns
+``(origin_entrypath, report_json)`` pairs. The plain report JSON values
+are still returned when the argument is omitted or ``False``. The origin
+is preserved across import and export cycles, old backups without the
+field fall back to the report's ``for_entrypath``.

@@ -837,7 +837,8 @@ class BaseStage(object):
         return links[0] if links else None
 
     def store_toxresult(self, link, toxresultdata,
-                        *, filename=None, hashes=None, last_modified=None):
+                        *, filename=None, hashes=None, last_modified=None,
+                        origin_entrypath=None):
         if self.customizer.readonly:
             raise ReadonlyIndex("index is marked read only")
         linkstore = self.get_mutable_linkstore_perstage(link.project, link.version)
@@ -848,21 +849,34 @@ class BaseStage(object):
                 DeprecationWarning,
                 stacklevel=2)
             toxresultdata = json.dumps(toxresultdata).encode("utf-8")
+        if origin_entrypath is None:
+            # the report was created in this index, so its origin is
+            # the storage path of the associated release file
+            origin_entrypath = link.relpath
         return linkstore.new_reflink(
             rel="toxresult",
             content_or_file=toxresultdata,
             for_entrypath=link,
             filename=filename,
             hashes=hashes,
-            last_modified=last_modified)
+            last_modified=last_modified,
+            origin_entrypath=origin_entrypath)
 
-    def get_toxresults(self, link):
-        l = []
+    def get_toxresults(self, link, with_origin=False):
+        result = []
         linkstore = self.get_linkstore_perstage(link.project, link.version)
         for reflink in linkstore.get_links(rel="toxresult", for_entrypath=link):
             with reflink.entry.file_open_read() as f:
-                l.append(json.load(f))
-        return l
+                toxresult = json.load(f)
+            if with_origin:
+                # older data doesn't have an explicit origin, the entrypath
+                # of the associated release file is used instead
+                result.append(
+                    (reflink.origin_entrypath or reflink.for_entrypath,
+                     toxresult))
+            else:
+                result.append(toxresult)
+        return result
 
     def filter_versions(self, project, versions):
         iterator = self.customizer.get_versions_filter_iter(project, versions)
@@ -1805,6 +1819,7 @@ class ELink:
     _log = linkdictprop("_log")
     relpath = linkdictprop("entrypath")
     for_entrypath = linkdictprop("for_entrypath", default=None)
+    origin_entrypath = linkdictprop("origin_entrypath", default=None)
     _hash_spec = linkdictprop("hash_spec", default="")
     rel = linkdictprop("rel", default=None)
     require_python = linkdictprop("require_python")
@@ -1816,6 +1831,8 @@ class ELink:
         self.linkdict = linkdict
         if self.for_entrypath is not None:
             assert "#" not in self.for_entrypath
+        if self.origin_entrypath is not None:
+            assert "#" not in self.origin_entrypath
         self.project = project
         self.version = version
 
@@ -1959,11 +1976,14 @@ class LinkStore:
         return link
 
     def new_reflink(self, rel, content_or_file, for_entrypath,
-                    *, filename=None, hashes=None, last_modified=None):
+                    *, filename=None, hashes=None, last_modified=None,
+                    origin_entrypath=None):
         if isinstance(for_entrypath, ELink):
             for_entrypath = for_entrypath.relpath
         elif for_entrypath is not None:
             assert "#" not in for_entrypath
+        if origin_entrypath is not None:
+            assert "#" not in origin_entrypath
         links = self.get_links(entrypath=for_entrypath)
         assert len(links) == 1, f"need exactly one reference, got {links}"
         base_entry = links[0].entry
@@ -1979,7 +1999,8 @@ class LinkStore:
         if last_modified is not None:
             entry.last_modified = last_modified
         return self._add_link_to_file_entry(
-            rel, entry, for_entrypath=for_entrypath)
+            rel, entry, for_entrypath=for_entrypath,
+            origin_entrypath=origin_entrypath)
 
     def remove_links(self, rel=None, basename=None, for_entrypath=None):
         linkdicts = self._get_inplace_linkdicts()
@@ -2031,15 +2052,22 @@ class LinkStore:
     def _get_inplace_linkdicts(self):
         return self.verdata.setdefault("+elinks", [])
 
-    def _add_link_to_file_entry(self, rel, file_entry, for_entrypath=None):
+    def _add_link_to_file_entry(self, rel, file_entry, for_entrypath=None,
+                                origin_entrypath=None):
         if isinstance(for_entrypath, ELink):
             for_entrypath = for_entrypath.relpath
         elif for_entrypath is not None:
             assert "#" not in for_entrypath
+        if isinstance(origin_entrypath, ELink):
+            origin_entrypath = origin_entrypath.relpath
+        elif origin_entrypath is not None:
+            assert "#" not in origin_entrypath
         new_linkdict = {"rel": rel, "entrypath": file_entry.relpath,
                         "hash_spec": file_entry._hash_spec, "_log": []}
         if for_entrypath:
             new_linkdict["for_entrypath"] = for_entrypath
+        if origin_entrypath:
+            new_linkdict["origin_entrypath"] = origin_entrypath
         linkdicts = self._get_inplace_linkdicts()
         linkdicts.append(new_linkdict)
         threadlog.info("added %r link %s", rel, file_entry.relpath)

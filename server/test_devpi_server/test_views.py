@@ -1655,6 +1655,25 @@ def test_upload_and_push_with_toxresults(mapp, testapp, outside_url, tox_result_
     assert history_log[1]['src'] == 'user1/dev'
     assert history_log[1]['dst'] == 'user1/prod'
 
+    # the origin of the pushed reports is the release file in the
+    # source index, while for_entrypath points at the pushed file
+    with testapp.xom.keyfs.read_transaction():
+        source_stage = testapp.xom.model.getstage("user1/dev")
+        target_stage = testapp.xom.model.getstage("user1/prod")
+        (source_link,) = source_stage.get_releaselinks("pkg1")
+        (target_link,) = target_stage.get_releaselinks("pkg1")
+        origins = target_stage.get_toxresults(
+            target_link, with_origin=True)
+        assert len(origins) == 2
+        assert all(
+            origin == source_link.relpath for origin, _ in origins)
+        assert all(
+            result == tox_result_data for _, result in origins)
+        target_store = target_stage.get_linkstore_perstage("pkg1", "2.6")
+        for tox_link in target_store.get_links(rel="toxresult"):
+            assert tox_link.for_entrypath == target_link.relpath
+            assert tox_link.origin_entrypath == source_link.relpath
+
 
 def test_upload_and_delete_project(mapp, testapp):
     api = mapp.create_and_use()
@@ -1787,6 +1806,8 @@ def test_upload_and_testdata(mapp, testapp, tox_result_data):
     pkgmeta = json.loads(testapp.get(link.href).body.decode("utf8"))
     assert pkgmeta == tox_result_data
     assert link.for_href.endswith(path)
+    # a freshly written report originates from the linked release file
+    assert link.origin_href.endswith(path)
 
 
 @proj

@@ -268,6 +268,7 @@ class IndexDump:
                 self.basedir.join(linkstore.project, link.version, entry.basename))
             self.add_filedesc("releasefile", linkstore.project, relpath,
                                version=linkstore.version,
+                               entrypath=link.relpath,
                                entrymapping=entry.meta,
                                log=link.get_logs())
 
@@ -279,6 +280,10 @@ class IndexDump:
                 self.basedir.join(linkstore.project, reflink._hash_spec,
                                   tox_link.basename)
             )
+            # older data doesn't record an explicit origin, in that case
+            # the entrypath of the associated release file is the origin
+            origin_entrypath = (
+                tox_link.origin_entrypath or tox_link.for_entrypath)
             self.add_filedesc(
                 type="toxresult",
                 project=linkstore.project,
@@ -286,6 +291,7 @@ class IndexDump:
                 version=linkstore.version,
                 entrymapping=tox_link.entry.meta,
                 for_entrypath=reflink.relpath,
+                origin_entrypath=origin_entrypath,
                 log=tox_link.get_logs(),
             )
 
@@ -490,13 +496,21 @@ class Importer:
             import_index = self.import_indexes[stage.name]
             projects = import_index.get("projects", {})
             files = import_index.get("files", [])
-            for project, versions in self.iter_projects_normalized(projects):
-                with self.xom.keyfs.write_transaction():
+            # the whole index is imported inside one transaction, so a
+            # failure rolls back every project, version, release file and
+            # toxresult of this import and leaves the index untouched
+            with self.xom.keyfs.write_transaction():
+                for project, versions in self.iter_projects_normalized(projects):
+                    project_files = [
+                        filedesc for filedesc in files
+                        if normalize_name(filedesc["projectname"])
+                        == normalize_name(project)]
                     for version, versiondata in versions.items():
                         assert "+elinks" not in versiondata
                         versiondata.pop('+doczip', None)
                         versiondata.pop(':action', None)
-                        assert not any(True for x in versiondata if x.startswith('+'))
+                        assert not any(
+                            True for x in versiondata if x.startswith('+'))
                         if not versiondata.get("version"):
                             name = versiondata["name"]
                             self.warn("%r: version metadata has no explicit "
@@ -508,15 +522,23 @@ class Importer:
                         else:
                             stage.add_project_name(versiondata["name"])
 
-                    # import release files
-                    for filedesc in files:
-                        if normalize_name(filedesc["projectname"]) == normalize_name(project):
+                    # release files have to be imported first, so toxresult
+                    # files can be matched to them regardless of their order
+                    # in the export data
+                    for filedesc in project_files:
+                        if filedesc["type"] == "releasefile":
                             imported_files.add(filedesc["relpath"])
                             self.import_filedesc(stage, filedesc, versions)
-            missing = set(x["relpath"] for x in files) - imported_files
-            if missing:
-                msg = f"Some files weren't imported: {', '.join(sorted(missing))}"
-                raise Fatal(msg)
+                    for filedesc in project_files:
+                        if filedesc["type"] != "releasefile":
+                            imported_files.add(filedesc["relpath"])
+                            self.import_filedesc(stage, filedesc, versions)
+                missing = set(x["relpath"] for x in files) - imported_files
+                if missing:
+                    msg = (
+                        "Some files weren't imported: "
+                        f"{', '.join(sorted(missing))}")
+                    raise Fatal(msg)
 
         self.tw.line("********* import_all: importing finished ***********")
 
@@ -609,17 +631,17 @@ class Importer:
             link = stage.store_doczip(
                 project, version, f, hashes=hashes, last_modified=last_modified)
         elif filedesc["type"] == "toxresult":
-            linkstore = stage.get_linkstore_perstage(
-                filedesc["projectname"], filedesc["version"])
-            # we can not search for the full relative path because
-            # it might use a different checksum
-            basename = posixpath.basename(filedesc["for_entrypath"])
+            link = self.get_toxresult_reflink(stage, filedesc)
             # toxresults didn't always have entrymapping in export dump
             last_modified = mapping.get("last_modified")
-            link, = linkstore.get_links(basename=basename)
+            # older exports don't record the origin entrypath, in that
+            # case the entrypath the report was created for is the origin
+            origin_entrypath = filedesc.get(
+                "origin_entrypath", filedesc["for_entrypath"])
             link = stage.store_toxresult(
                 link, f, filename=posixpath.basename(filedesc["relpath"]),
-                hashes=hashes, last_modified=last_modified)
+                hashes=hashes, last_modified=last_modified,
+                origin_entrypath=origin_entrypath)
         else:
             msg = f"unknown file type: {type}"
             f.close()
@@ -631,6 +653,67 @@ class Importer:
             else:
                 link.add_logs(history_log)
         f.close()
+
+    def get_toxresult_reflink(self, stage, filedesc):
+        """ Find the release file link a toxresult belongs to.
+
+        The match is restricted to the index of the report as well as the
+        normalized project name and version. Newer exports provide an
+        ``entrypath`` on the release file description which is matched
+        against ``for_entrypath`` directly, otherwise the basename of the
+        release file is used.
+        """
+        projectname = filedesc["projectname"]
+        version = filedesc["version"]
+        norm_name = normalize_name(projectname)
+        for_entrypath = filedesc["for_entrypath"]
+        import_index = self.import_indexes[stage.name]
+        release_filedescs = [
+            x for x in import_index.get("files", [])
+            if x["type"] == "releasefile"
+            and normalize_name(x["projectname"]) == norm_name
+            and x["version"] == version]
+        entrypath_filedescs = [
+            x for x in release_filedescs if "entrypath" in x]
+        if entrypath_filedescs:
+            matches = [
+                x for x in entrypath_filedescs
+                if x["entrypath"] == for_entrypath]
+        else:
+            # exports without entrypath information, match against the
+            # basename of the release file
+            basename = posixpath.basename(for_entrypath)
+            matches = [
+                x for x in release_filedescs
+                if posixpath.basename(x["relpath"]) == basename]
+        if len(matches) != 1:
+            self._raise_toxresult_match_error(
+                stage, filedesc, matches, release_filedescs)
+        (filedesc_match,) = matches
+        linkstore = stage.get_linkstore_perstage(projectname, version)
+        if "entrypath" in filedesc_match:
+            links = linkstore.get_links(
+                entrypath=filedesc_match["entrypath"])
+        else:
+            links = linkstore.get_links(
+                basename=posixpath.basename(filedesc_match["relpath"]))
+        if len(links) != 1:
+            self._raise_toxresult_match_error(
+                stage, filedesc, links, release_filedescs)
+        return links[0]
+
+    def _raise_toxresult_match_error(
+            self, stage, filedesc, matches, release_filedescs):
+        for_entrypath = filedesc["for_entrypath"]
+        if not release_filedescs or not matches:
+            msg = (
+                f"Couldn't find a release file in index {stage.name!r} "
+                f"matching toxresult for_entrypath {for_entrypath!r}.")
+        else:
+            msg = (
+                f"Found multiple release files in index {stage.name!r} "
+                f"matching toxresult for_entrypath {for_entrypath!r}.")
+        raise Fatal(msg)
 
 
 class IndexTree:
