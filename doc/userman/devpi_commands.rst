@@ -527,7 +527,8 @@ devpi command reference (server)
                         [--master-url DEPRECATED_MASTER_URL]
                         [--replica-file-search-path PATH] [--hard-links]
                         [--file-replication-threads NUM] [--proxy-timeout NUM]
-                        [--no-replica-streaming] [--request-timeout NUM]
+                        [--no-replica-streaming]
+                        [--replica-integrity-key FILE] [--request-timeout NUM]
                         [--offline-mode] [--serverdir DIR] [--storage NAME]
                         [--keyfs-cache-size NUM] [--secretfile path]
                         [--requests-only] [--restrict-modify SPEC] [--theme THEME]
@@ -631,6 +632,12 @@ devpi command reference (server)
       --no-replica-streaming
                             use separate requests instead of replica streaming
                             protocol [False]
+      --replica-integrity-key FILE
+                            path to a file containing exactly 32 raw bytes used as
+                            the shared key for authenticating replica changelog
+                            responses. The primary and all replicas must use the
+                            same key file. When omitted on both sides, replication
+                            uses the legacy unauthenticated protocol. [None]
 
     request options:
       --request-timeout NUM

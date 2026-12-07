@@ -183,6 +183,10 @@ def _main(pluginmanager, argv=None):
     # now we can configure logging
     configure_logging(config.args)
 
+    # validate the replica integrity key early so a missing or
+    # wrongly sized key file aborts startup with a non-zero exit code
+    _ = config.replica_integrity_key
+
     if not config.nodeinfo_path.exists():
         msg = (
             f"The path '{config.server_path}' contains no devpi-server data, "

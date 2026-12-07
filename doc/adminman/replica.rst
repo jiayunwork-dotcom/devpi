@@ -47,6 +47,79 @@ interchangeably.  Specify ``--debug`` to see more output related to the
 replica operations.
 
 
+Authenticating changelog responses through a proxy
+----------------------------------------------------
+
+When a replica pulls the changelog through a reverse proxy or another
+intermediary, a cached, replayed or tampered response could otherwise be
+accepted as if it came from the primary.  The
+``--replica-integrity-key FILE`` option adds end-to-end authentication to
+the ``/+changelog/{serial}-`` protocol.  The option must be passed to
+**both** the primary and every replica, and all sides must use the same
+key file containing **exactly 32 raw bytes** (do not base64-encode the
+key)::
+
+    # create the shared 32 byte key once, for example on the primary
+    umask 077
+    openssl rand -out replica-integrity.key 32
+    # alternatively:  head -c 32 /dev/urandom > replica-integrity.key
+
+    # start the primary with the shared key
+    devpi-server --serverdir primarydir --role primary \
+        --secretfile "${DEVPISERVER_SECRETFILE}" \
+        --replica-integrity-key /etc/devpi/replica-integrity.key
+
+    # start the replica with the same key file
+    devpi-server --primary-url http://primary.example.com \
+        --serverdir replicadir --port 4000 \
+        --secretfile "${DEVPISERVER_SECRETFILE}" \
+        --replica-integrity-key /etc/devpi/replica-integrity.key
+
+The integrity key is separate from the ``--secretfile`` secret used for
+user authentication and the existing replica bearer tokens.  If the
+key file cannot be read or does not contain exactly 32 bytes,
+``devpi-server`` aborts startup with a non-zero exit status.  When the
+option is omitted on both sides, replication behaves exactly as before
+and uses the legacy protocol.  Mixing enabled and disabled sides means
+the enabled replica rejects the unauthenticated answers from the other
+side instead of replicating.
+
+With the key enabled, the replica generates a fresh random challenge for
+every ``/+changelog/{serial}-`` request.  The primary authenticates a
+transcript binding the challenge, the requested start serial, its own
+UUID, the HTTP status code and the ``X-DEVPI-SERIAL`` response header
+with an HMAC-SHA256 tag, and every changelog record additionally carries
+a tag over its serial number and its exact raw changelog bytes.  The
+replica verifies the response headers before trusting their serial and
+verifies each record before writing it.
+
+Records are imported as a contiguous sequence starting at the requested
+serial; complete and verified records are committed as soon as they are
+parsed, even while a streaming response is still being received.  If a
+record fails verification, a serial is missing or duplicated, or the
+stream ends before its authentication marker, only the already committed
+continuous prefix is retained.  The failing record and everything after
+it are neither written to KeyFS nor handed to the import subscribers.
+The same verification and continuity checks apply with
+``--no-replica-streaming``, which uses the non-streaming response format.
+A ``202 Accepted`` response only reports progress and never imports
+records; its headers are authenticated as well.
+
+An enabled replica rejects responses that carry no valid integrity
+authentication, including answers from older devpi-server versions.
+After the replica has bound to a primary UUID (persisted in its
+``.nodeinfo`` as ``primary-uuid``), it only accepts authenticated
+responses whose primary UUID matches that binding; a rejected response
+leaves the existing binding untouched.  A freshly initialized replica
+that has not committed a change reports an empty ``primary-uuid`` in
+``/+status``; after the first committed change the bound UUID survives a
+restart, and the next request resumes from the last committed serial
+plus one.  The ``primary-serial`` value reported by ``/+status`` is only
+taken from response headers that passed authentication and match the
+binding; an already verified response header remains valid for status
+even if later records in the same response turn out to be invalid.
+
+
 Implemented user stories
 -------------------------------------------
 

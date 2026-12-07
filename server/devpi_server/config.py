@@ -35,6 +35,8 @@ DEFAULT_ARGON2_MEMORY_COST = 524288
 DEFAULT_ARGON2_PARALLELISM = 8
 DEFAULT_ARGON2_TIME_COST = 16
 
+REPLICA_INTEGRITY_KEY_LENGTH = 32
+
 
 def strtobool(val):
     val = val.lower()
@@ -267,6 +269,15 @@ def add_replica_options(parser, pluginmanager):
         "--no-replica-streaming", dest="replica_streaming",
         default=True, action="store_false",
         help="use separate requests instead of replica streaming protocol")
+
+    parser.addoption(
+        "--replica-integrity-key", dest="replica_integrity_key",
+        metavar="FILE", type=str, default=None,
+        help="path to a file containing exactly 32 raw bytes used as the "
+             "shared key for authenticating replica changelog responses. "
+             "The primary and all replicas must use the same key file. "
+             "When omitted on both sides, replication uses the legacy "
+             "unauthenticated protocol.")
 
 
 def add_request_options(parser, pluginmanager):
@@ -906,6 +917,39 @@ class Config:
     @property
     def replica_streaming(self):
         return getattr(self.args, 'replica_streaming', True)
+
+    @property
+    def replica_integrity_key_path(self):
+        path = getattr(self.args, 'replica_integrity_key', None)
+        if path is None:
+            return None
+        return Path(path).expanduser()
+
+    @property
+    def replica_integrity_key(self):
+        """Return the raw 32 byte replica integrity key or None.
+
+        The key file is read on every access so that a rotated file is
+        picked up by the next request, but startup code calls this once
+        to fail fast with a non-zero exit if the file is missing or has
+        the wrong size.
+        """
+        from .main import Fatal
+        key_path = self.replica_integrity_key_path
+        if key_path is None:
+            return None
+        try:
+            key = key_path.read_bytes()
+        except OSError as e:
+            raise Fatal(
+                f"Could not read replica integrity key file "
+                f"{key_path}: {e}") from e
+        if len(key) != REPLICA_INTEGRITY_KEY_LENGTH:
+            raise Fatal(
+                f"Replica integrity key file {key_path} must contain "
+                f"exactly {REPLICA_INTEGRITY_KEY_LENGTH} raw bytes, "
+                f"got {len(key)} bytes.")
+        return key
 
     @property
     def requests_only(self):

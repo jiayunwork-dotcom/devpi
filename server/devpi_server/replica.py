@@ -3,6 +3,7 @@ from .config import hookimpl
 from .exceptions import lazy_format_exception
 from .filestore import ChecksumError
 from .filestore import FileEntry
+from .fileutil import LoadError
 from .fileutil import buffered_iterator
 from .fileutil import dumps
 from .fileutil import load
@@ -28,6 +29,8 @@ from repoze.lru import LRUCache
 from webob.headers import EnvironHeaders
 from webob.headers import ResponseHeaders
 import contextlib
+import hashlib
+import hmac
 import io
 import itsdangerous
 import os
@@ -48,6 +51,18 @@ H_REPLICA_FILEREPL = "X-DEVPI-REPLICA-FILEREPL"
 H_EXPECTED_MASTER_ID = "X-DEVPI-EXPECTED-MASTER-ID"
 H_EXPECTED_PRIMARY_ID = "X-DEVPI-EXPECTED-PRIMARY-ID"
 
+# Replica changelog integrity protocol (shared 32 raw byte key).
+H_REPLICA_CHALLENGE = "X-DEVPI-REPLICA-CHALLENGE"
+H_REPLICA_INTEGRITY = "X-DEVPI-REPLICA-INTEGRITY"
+H_REPLICA_INTEGRITY_VERSION = "X-DEVPI-REPLICA-INTEGRITY-VERSION"
+REPLICA_INTEGRITY_VERSION = "1"
+REPLICA_INTEGRITY_CHALLENGE_BYTES = 32
+REPLICA_INTEGRITY_KEY_LENGTH = 32
+# emitted as the final authenticated frame so the replica can tell a
+# complete stream from a truncated one ("断流")
+REPLICA_INTEGRITY_END_MARKER = b"devpi-server-replica-integrity-end-v1"
+_INTEGRITY_DOMAIN = b"devpi-server-replica-integrity-v1"
+
 MAX_REPLICA_BLOCK_TIME = 30.0
 REPLICA_USER_NAME = "+replica"
 REPLICA_REQUEST_TIMEOUT = MAX_REPLICA_BLOCK_TIME * 1.25
@@ -59,6 +74,204 @@ MAX_REPLICA_CHANGES_SIZE = 5 * 1024 * 1024
 
 
 notset = object()
+
+
+class ReplicaIntegrityError(Exception):
+    """A changelog response or record failed integrity verification."""
+
+
+def new_replica_challenge():
+    """Return a fresh random challenge as a hex string."""
+    return secrets.token_hex(REPLICA_INTEGRITY_CHALLENGE_BYTES)
+
+
+def _integrity_mac(key, parts):
+    """Compute a length-prefixed HMAC-SHA256 transcript."""
+    mac = hmac.new(key, digestmod=hashlib.sha256)
+    mac.update(_INTEGRITY_DOMAIN)
+    for part in parts:
+        if isinstance(part, str):
+            part = part.encode("utf-8")
+        elif isinstance(part, int):
+            part = str(part).encode("ascii")
+        mac.update(len(part).to_bytes(4, byteorder="big"))
+        mac.update(part)
+    return mac.digest()
+
+
+def integrity_header_mac(key, *, challenge, start_serial, primary_uuid,
+                         status_code, devpi_serial):
+    """MAC proving the round metadata of a changelog response."""
+    return _integrity_mac(key, [
+        b"response-header",
+        REPLICA_INTEGRITY_VERSION.encode("ascii"),
+        challenge,
+        start_serial,
+        primary_uuid,
+        status_code,
+        devpi_serial,
+    ])
+
+
+def integrity_record_mac(key, *, challenge, start_serial, primary_uuid,
+                         serial, raw):
+    """MAC authenticating one changelog record's serial and raw bytes."""
+    return _integrity_mac(key, [
+        b"changelog-record",
+        REPLICA_INTEGRITY_VERSION.encode("ascii"),
+        challenge,
+        start_serial,
+        primary_uuid,
+        serial,
+        raw,
+    ])
+
+
+class ReplicaIntegritySigner:
+    """Signs the round headers and per-record frames on the primary."""
+
+    def __init__(self, key, *, challenge, start_serial, primary_uuid):
+        if len(key) != REPLICA_INTEGRITY_KEY_LENGTH:
+            raise ReplicaIntegrityError(
+                "replica integrity key must be exactly "
+                f"{REPLICA_INTEGRITY_KEY_LENGTH} raw bytes")
+        self.key = key
+        self.challenge = challenge
+        self.start_serial = start_serial
+        self.primary_uuid = primary_uuid
+
+    def header_mac(self, status_code, devpi_serial):
+        return integrity_header_mac(
+            self.key,
+            challenge=self.challenge,
+            start_serial=self.start_serial,
+            primary_uuid=self.primary_uuid,
+            status_code=status_code,
+            devpi_serial=str(devpi_serial)).hex()
+
+    def sign_headers(self, status_code, devpi_serial):
+        return {
+            H_REPLICA_INTEGRITY_VERSION: REPLICA_INTEGRITY_VERSION,
+            H_REPLICA_INTEGRITY: self.header_mac(status_code, devpi_serial),
+        }
+
+    def record_tag(self, serial, raw):
+        return integrity_record_mac(
+            self.key,
+            challenge=self.challenge,
+            start_serial=self.start_serial,
+            primary_uuid=self.primary_uuid,
+            serial=serial,
+            raw=raw)
+
+
+def verify_replica_integrity_headers(key, headers, *, status_code,
+                                     challenge, start_serial):
+    """Verify the response round header MAC.
+
+    Returns the authenticated ``(primary_uuid, devpi_serial)``.
+    Raises :class:`ReplicaIntegrityError` for any missing or invalid
+    authentication.
+    """
+    version = headers.get(H_REPLICA_INTEGRITY_VERSION)
+    if version != REPLICA_INTEGRITY_VERSION:
+        raise ReplicaIntegrityError(
+            "response is missing a valid replica integrity version header")
+    mac_hex = headers.get(H_REPLICA_INTEGRITY)
+    if not mac_hex:
+        raise ReplicaIntegrityError(
+            "response is missing the replica integrity authentication header")
+    primary_uuid = headers.get(H_PRIMARY_UUID) or headers.get(H_MASTER_UUID)
+    if not primary_uuid:
+        raise ReplicaIntegrityError(
+            "authenticated response carries no primary UUID header")
+    serial_header = headers.get("X-DEVPI-SERIAL")
+    try:
+        devpi_serial = int(serial_header)
+    except (TypeError, ValueError) as e:
+        raise ReplicaIntegrityError(
+            f"response has invalid X-DEVPI-SERIAL header: {serial_header!r}") from e
+    try:
+        provided = bytes.fromhex(mac_hex)
+    except (TypeError, ValueError) as e:
+        raise ReplicaIntegrityError(
+            "replica integrity header is not a hex encoded MAC") from e
+    expected = integrity_header_mac(
+        key,
+        challenge=challenge,
+        start_serial=start_serial,
+        primary_uuid=primary_uuid,
+        status_code=status_code,
+        devpi_serial=str(devpi_serial))
+    if not hmac.compare_digest(provided, expected):
+        raise ReplicaIntegrityError(
+            "replica integrity header authentication failed "
+            "(challenge, serial, UUID, status or X-DEVPI-SERIAL mismatch)")
+    return primary_uuid, devpi_serial
+
+
+def iter_verified_changelog_records(
+    stream, key, *, challenge, start_serial, primary_uuid
+):
+    """Yield ``(serial, changes, raw)`` for verified contiguous records.
+
+    Every record's serial and raw changelog bytes are checked against
+    its per-record MAC and the serials must form a contiguous run
+    starting at ``start_serial``.  Any authentication, sequencing or
+    truncation problem raises :class:`ReplicaIntegrityError` after the
+    already yielded records have been committed by the caller.
+    """
+    expected_serial = start_serial
+    while True:
+        try:
+            first = load(stream)
+        except (EOFError, StopIteration) as e:
+            # the streaming ReadableIterabel signals exhaustion with
+            # StopIteration while BytesIO/load raise EOFError; either
+            # way a missing end marker means a broken/truncated stream
+            raise ReplicaIntegrityError(
+                "authenticated changelog stream ended before the end marker "
+                "(stream broken)") from e
+        if isinstance(first, bytes) and first == REPLICA_INTEGRITY_END_MARKER:
+            return
+        serial = first
+        if isinstance(serial, bool) or not isinstance(serial, int):
+            raise ReplicaIntegrityError(
+                f"expected changelog serial integer, got {type(serial)!r}")
+        try:
+            raw = load(stream)
+            tag = load(stream)
+        except (EOFError, StopIteration, LoadError) as e:
+            raise ReplicaIntegrityError(
+                f"truncated or corrupted record for serial {serial}") from e
+        if not isinstance(raw, bytes) or not isinstance(tag, bytes):
+            raise ReplicaIntegrityError(
+                f"invalid authenticated record framing for serial {serial}")
+        expected_tag = integrity_record_mac(
+            key,
+            challenge=challenge,
+            start_serial=start_serial,
+            primary_uuid=primary_uuid,
+            serial=serial,
+            raw=raw)
+        if not hmac.compare_digest(tag, expected_tag):
+            raise ReplicaIntegrityError(
+                f"record authentication failed for serial {serial}")
+        if serial != expected_serial:
+            if serial < expected_serial:
+                problem = "duplicate"
+            else:
+                problem = "missing"
+            raise ReplicaIntegrityError(
+                f"{problem} changelog serial: expected {expected_serial}, "
+                f"got {serial}")
+        try:
+            (changes, rel_renames) = loads(raw)
+        except LoadError as e:
+            raise ReplicaIntegrityError(
+                f"cannot decode original changelog content for serial {serial}") from e
+        yield serial, changes, raw
+        expected_serial += 1
 
 
 class IndexType:
@@ -234,6 +447,25 @@ class PrimaryChangelogRequest:
             raise HTTPForbidden(
                 "Authenticated identity '%r' isn't from replica." % identity)
 
+    def _get_integrity_signer(self, start_serial):
+        """Build the signer for an authenticated replica request.
+
+        Returns None when the primary has no integrity key or the
+        request carries no challenge (legacy client), in which case
+        the historical unsigned protocol is used.
+        """
+        key = self.xom.config.replica_integrity_key
+        if key is None:
+            return None
+        challenge = self.request.headers.get(H_REPLICA_CHALLENGE)
+        if not challenge:
+            return None
+        return ReplicaIntegritySigner(
+            key,
+            challenge=challenge,
+            start_serial=start_serial,
+            primary_uuid=self.xom.config.get_primary_uuid())
+
     @view_config(route_name="/+changelog/{serial}")
     def get_changes(self):
         # this method is called from all replica servers
@@ -269,27 +501,32 @@ class PrimaryChangelogRequest:
         preferres_streaming = (
             (REPLICA_CONTENT_TYPE, 1.0) in acceptable
             and ("application/octet-stream", 1.0) not in acceptable)
+        start_serial = int(self.request.matchdict["serial"])
+        signer = self._get_integrity_signer(start_serial)
         if preferres_streaming:
             # a replica which accepts streams has a lower priority for
             # "application/octet-stream" as the old default "Accept: */*"
-            return self.get_streaming_changes()
+            return self.get_streaming_changes(signer=signer)
 
         self.verify_primary()
 
-        start_serial = int(self.request.matchdict["serial"])
-
         with self.update_replica_status(start_serial):
             keyfs = self.xom.keyfs
-            self._wait_for_serial(start_serial)
+            self._wait_for_serial(start_serial, signer=signer)
             devpi_serial = keyfs.get_current_serial()
             all_changes = []
+            raw_entries = []
             raw_size = 0
             start_time = time.time()
             for serial in range(start_serial, devpi_serial + 1):
                 raw_entry = keyfs.tx.conn.get_raw_changelog_entry(serial)
                 raw_size += len(raw_entry)
-                (changes, rel_renames) = loads(raw_entry)
-                all_changes.append((serial, changes))
+                if signer is not None:
+                    # keep the exact original bytes for per-record MACs
+                    raw_entries.append((serial, raw_entry))
+                else:
+                    (changes, rel_renames) = loads(raw_entry)
+                    all_changes.append((serial, changes))
                 now = time.time()
                 if raw_size > self.MAX_REPLICA_CHANGES_SIZE:
                     threadlog.debug('Changelog raw size %s', raw_size)
@@ -297,18 +534,36 @@ class PrimaryChangelogRequest:
                 if (now - start_time) > (self.REPLICA_MULTIPLE_TIMEOUT):
                     threadlog.debug('Changelog timeout %s', raw_size)
                     break
-            raw_entry = dumps(all_changes)
-            return Response(body=raw_entry, status=200, headers={
+            headers = {
                 "Content-Type": "application/octet-stream",
-                "X-DEVPI-SERIAL": str(devpi_serial)})
+                "X-DEVPI-SERIAL": str(devpi_serial)}
+            if signer is not None:
+                body = self._build_authenticated_body(signer, raw_entries)
+                headers.update(signer.sign_headers(200, devpi_serial))
+            else:
+                body = dumps(all_changes)
+            return Response(body=body, status=200, headers=headers)
 
-    def get_streaming_changes(self):
+    def _build_authenticated_body(self, signer, entries):
+        out = io.BytesIO()
+        for serial, raw_entry in entries:
+            out.write(dumps(serial))
+            # frame the exact original raw changelog bytes so the
+            # replica can authenticate and decode them record by record
+            out.write(dumps(raw_entry))
+            out.write(dumps(signer.record_tag(serial, raw_entry)))
+        out.write(dumps(REPLICA_INTEGRITY_END_MARKER))
+        return out.getvalue()
+
+    def get_streaming_changes(self, signer=None):
         self.verify_primary()
 
         start_serial = int(self.request.matchdict["serial"])
+        if signer is None:
+            signer = self._get_integrity_signer(start_serial)
 
         keyfs = self.xom.keyfs
-        self._wait_for_serial(start_serial)
+        self._wait_for_serial(start_serial, signer=signer)
         devpi_serial = keyfs.get_current_serial()
         threadlog.info("Streaming from %s to %s", start_serial, devpi_serial)
 
@@ -317,19 +572,29 @@ class PrimaryChangelogRequest:
                 with keyfs.get_connection() as conn:
                     raw = conn.get_raw_changelog_entry(serial)
                 with self.update_replica_status(serial, streaming=True):
-                    yield dumps(serial)
-                    yield raw
+                    if signer is not None:
+                        yield dumps(serial)
+                        yield dumps(raw)
+                        yield dumps(signer.record_tag(serial, raw))
+                    else:
+                        yield dumps(serial)
+                        yield raw
             # update status again when done
             with self.update_replica_status(devpi_serial + 1, streaming=False):
                 pass
+            if signer is not None:
+                yield dumps(REPLICA_INTEGRITY_END_MARKER)
 
+        headers = {
+            "Content-Type": REPLICA_CONTENT_TYPE,
+            "X-DEVPI-SERIAL": str(devpi_serial)}
+        if signer is not None:
+            headers.update(signer.sign_headers(200, devpi_serial))
         return Response(
             app_iter=buffered_iterator(iter_changelog_entries()),
-            status=200, headers={
-                "Content-Type": REPLICA_CONTENT_TYPE,
-                "X-DEVPI-SERIAL": str(devpi_serial)})
+            status=200, headers=headers)
 
-    def _wait_for_serial(self, serial):
+    def _wait_for_serial(self, serial, signer=None):
         keyfs = self.xom.keyfs
         next_serial = keyfs.get_next_serial()
         if serial > next_serial:
@@ -341,9 +606,13 @@ class PrimaryChangelogRequest:
                 timeout = self.MAX_REPLICA_BLOCK_TIME
             arrived = keyfs.wait_tx_serial(serial, timeout=timeout)
             if not arrived:
+                current_serial = str(keyfs.get_current_serial())
+                headers = {"X-DEVPI-SERIAL": current_serial}
+                if signer is not None:
+                    headers.update(signer.sign_headers(202, current_serial))
                 raise HTTPAccepted(
                     "no new transaction yet",
-                    headers={"X-DEVPI-SERIAL": str(keyfs.get_current_serial())})
+                    headers=headers)
         return serial
 
 
@@ -398,6 +667,20 @@ class HTTPClient:
             timeout=timeout,
             extra_headers=extra_headers,
         )
+
+
+class IntegrityRound:
+    """Per-request integrity state for one ``/+changelog/{serial}-`` fetch."""
+
+    def __init__(self, key, *, start_serial):
+        self.key = key
+        self.start_serial = start_serial
+        self.challenge = new_replica_challenge()
+        self.primary_uuid = None
+        self.devpi_serial = None
+        # set for the first contact so the durable binding is written
+        # together with the first committed record
+        self.bootstrap_uuid = None
 
 
 class ReplicaThread:
@@ -514,7 +797,7 @@ class ReplicaThread:
         self._primary_serial = serial
         self._primary_serial_timestamp = now
 
-    def fetch(self, handler, url):
+    def fetch(self, handler, url, *, start_serial=None):
         if self.initial_fetch:
             url = URL(url)
             if url.query:
@@ -524,6 +807,12 @@ class ReplicaThread:
             url = url.url
         log = self.log
         config = self.xom.config
+        integrity_key = config.replica_integrity_key
+        integrity_round = None
+        if integrity_key is not None and start_serial is not None:
+            # a fresh random challenge for every changelog request
+            integrity_round = IntegrityRound(
+                key=integrity_key, start_serial=start_serial)
         log.info("fetching %s", url)
         with contextlib.ExitStack() as cstack:
             try:
@@ -531,6 +820,8 @@ class ReplicaThread:
                 headers = (
                     {"Accept": REPLICA_ACCEPT_STREAMING} if self.use_streaming else {}
                 )
+                if integrity_round is not None:
+                    headers[H_REPLICA_CHALLENGE] = integrity_round.challenge
                 r = self.http.stream(
                     cstack,
                     "GET",
@@ -553,6 +844,10 @@ class ReplicaThread:
             if r.status_code not in (200, 202):
                 log.error("%s %s: failed fetching %s", r.status_code, r.reason, url)
                 return False
+
+            if integrity_round is not None:
+                return self.fetch_verified(
+                    r, url, integrity_round, handler)
 
             # we check that the remote instance
             # has the same UUID we saw last time
@@ -622,6 +917,74 @@ class ReplicaThread:
                 return True
             return False
 
+    def fetch_verified(self, r, url, round_, handler):
+        """Handle a response when the replica integrity key is enabled."""
+        log = self.log
+        config = self.xom.config
+        try:
+            auth_uuid, auth_serial = verify_replica_integrity_headers(
+                round_.key,
+                r.headers,
+                status_code=r.status_code,
+                challenge=round_.challenge,
+                start_serial=round_.start_serial)
+        except ReplicaIntegrityError as e:
+            # an enabled replica rejects unauthenticated/old answers and
+            # never touches the existing primary binding
+            log.error(
+                "rejecting replica changelog response for %s: %s "
+                "(bound primary UUID: %r)",
+                url, e, config.get_primary_uuid())
+            return False
+
+        legacy_uuid = r.headers.get(
+            H_PRIMARY_UUID, r.headers.get(H_MASTER_UUID))
+        if legacy_uuid and legacy_uuid != auth_uuid:
+            log.error(
+                "rejecting response for %s: authenticated primary UUID %r "
+                "disagrees with %r header value %r",
+                url, auth_uuid, H_PRIMARY_UUID, legacy_uuid)
+            return False
+
+        bound_uuid = config.get_primary_uuid()
+        if bound_uuid and auth_uuid != bound_uuid:
+            # the response is authentic for another primary: reject it
+            # but keep the previously established binding
+            log.error(
+                "rejecting response for primary UUID %r because replica is "
+                "bound to primary UUID %r; keeping the existing binding",
+                auth_uuid, bound_uuid)
+            return False
+
+        if not bound_uuid:
+            # bootstrap: persist the UUID atomically with the first commit
+            round_.bootstrap_uuid = auth_uuid
+        round_.primary_uuid = auth_uuid
+        round_.devpi_serial = auth_serial
+
+        # the round header is authenticated and matches the binding, so
+        # its X-DEVPI-SERIAL is valid for /+status even when the records
+        # later fail verification
+        self.update_primary_serial(auth_serial)
+
+        if r.status_code == 202:
+            # 202 only reports progress, it never imports records
+            log.debug("%s: trying again %s\n", r.status_code, url)
+            return True
+
+        try:
+            handler(r, round_)
+        except mythread.Shutdown:
+            raise
+        except Exception as e:  # noqa: BLE001
+            # the verified continuous prefix has already been committed
+            log.error(
+                "could not process authenticated changelog %s: %s", url, e)
+            return False
+        else:
+            self.update_primary_serial(auth_serial, ignore_lower=True)
+            return True
+
     def handler_multi(self, response):
         if response.headers.get("content-type", "") == REPLICA_CONTENT_TYPE:
             with contextlib.closing(response):
@@ -638,14 +1001,64 @@ class ReplicaThread:
                 except EOFError:
                     pass
         else:
-            all_changes = loads(response.content)
+            body = self._read_response_body(response)
+            all_changes = loads(body)
             for serial, changes in all_changes:
                 self.xom.keyfs.import_changes(serial, changes)
                 self.update_primary_serial(serial, update_sync=False, ignore_lower=True)
 
+    @staticmethod
+    def _read_response_body(response):
+        # the real HTTP client keeps the response in streaming mode, so
+        # the body has to be read before accessing ``content``; the test
+        # mock responses already carry the bytes and have no ``read``
+        read = getattr(response, "read", None)
+        if callable(read):
+            read()
+        return response.content
+
+    def handler_integrity(self, response, round_):
+        if response.headers.get("content-type", "") == REPLICA_CONTENT_TYPE:
+            with contextlib.closing(response):
+                readableiterable = ReadableIterabel(response.iter_bytes(65536))
+                stream = io.BufferedReader(readableiterable, buffer_size=65536)
+                records = iter_verified_changelog_records(
+                    stream,
+                    round_.key,
+                    challenge=round_.challenge,
+                    start_serial=round_.start_serial,
+                    primary_uuid=round_.primary_uuid)
+                self._import_verified_records(records, round_)
+        else:
+            stream = io.BytesIO(self._read_response_body(response))
+            records = iter_verified_changelog_records(
+                stream,
+                round_.key,
+                challenge=round_.challenge,
+                start_serial=round_.start_serial,
+                primary_uuid=round_.primary_uuid)
+            self._import_verified_records(records, round_)
+
+    def _import_verified_records(self, records, round_):
+        for serial, changes, raw in records:
+            if round_.bootstrap_uuid is not None:
+                # write the primary binding before the first KeyFS commit
+                # so a crash right after the commit still exposes the UUID
+                self.xom.config.set_primary_uuid(round_.bootstrap_uuid)
+                round_.bootstrap_uuid = None
+            # only verified, contiguous records reach KeyFS and subscribers
+            self.xom.keyfs.import_changes(serial, changes)
+            self.update_primary_serial(
+                serial, update_sync=False, ignore_lower=True)
+
     def fetch_multi(self, serial):
         url = self.primary_url.joinpath("+changelog", "%s-" % serial).url
-        return self.fetch(self.handler_multi, url)
+        handler = (
+            self.handler_integrity
+            if self.xom.config.replica_integrity_key is not None
+            else self.handler_multi
+        )
+        return self.fetch(handler, url, start_serial=serial)
 
     def tick(self):
         self.thread.exit_if_shutdown()
